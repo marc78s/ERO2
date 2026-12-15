@@ -7,7 +7,7 @@ import pandas as pd
 
 class Utils():
     """
-    Functions shared by the classes waterfall_simulation_1, waterfall_simulation_2 and waterfall_simulation_3.
+    Functions shared by the Waterfall and Channels and Dams simulations.
 
     In the dataframes, a refused agent keeps its row with NaN for the times it never reached, so statistics
     only cover the agents that were served.
@@ -22,7 +22,8 @@ class Utils():
         return pd.Series(np.cumsum(gen.exponential(1.0 / lamda, t_size)))
 
     @staticmethod
-    def simulate_queue(gen, t_arrivals, mu, n_servers, capacity=np.inf, p_backup=0.0, service_law=None):
+    def simulate_queue(gen, t_arrivals, mu, n_servers, capacity=np.inf, p_backup=0.0,
+                       service_law=None, *, service_times=None):
         """
         Simulates a FIFO queue with n_servers identical servers, exponential by default.
 
@@ -35,6 +36,8 @@ class Utils():
             p_backup    : probability that an agent is backed up, in which case it is never refused and waits
                           in an infinite back-up for a place when the queue is full.
             service_law : function (gen, mean, size) -> array of service times. If None, exponential law.
+            service_times: optional series indexed by agent. If supplied, durations are taken from the
+                           series instead of drawing them from mu or service_law.
 
         Returns :
             A dataframe indexed by agent, sorted by queue arrival time, containing queue arrival times
@@ -44,10 +47,13 @@ class Utils():
             (the agent was backed up) and rescued (the agent found the queue full and was kept by the back-up,
             it would have been refused without it).
         """
-        t_arrivals = t_arrivals.dropna().sort_values()
+        order = 'stable' if service_times is not None else 'quicksort'
+        t_arrivals = t_arrivals.dropna().sort_values(kind=order)
         t_arval_queue = t_arrivals.to_numpy()
         n = len(t_arval_queue)
-        if service_law is None:
+        if service_times is not None:
+            services = service_times.loc[t_arrivals.index].to_numpy()
+        elif service_law is None:
             services = gen.exponential(1.0 / mu, n)
         else:
             services = service_law(gen, 1.0 / mu, n)
@@ -76,20 +82,24 @@ class Utils():
             t_depart_sys[i] = start + services[i]
             heapq.heapreplace(free_at, t_depart_sys[i])
 
-        tops = pd.DataFrame({
-            't_arval_queue': t_arval_queue,
-            't_arval_srv': t_arval_srv,
-            't_depart_sys': t_depart_sys
-        }, index=t_arrivals.index)
-        tops.index.name = 'agent'
-
-        tops['t_sojourn'] = tops['t_depart_sys'] - tops['t_arval_queue']
-        tops['t_waiting'] = tops['t_arval_srv'] - tops['t_arval_queue']
-        tops['t_service'] = tops['t_depart_sys'] - tops['t_arval_srv']
+        tops = Utils.queue_tops(t_arrivals, t_arval_srv, t_depart_sys)
         if p_backup > 0:
             tops['backed_up'] = backed_up
             tops['rescued'] = rescued
         return tops
+
+    @staticmethod
+    def queue_tops(t_arrivals, t_start, t_depart):
+        """Builds the standard queue dataframe from arrivals, starts and departures in the same order."""
+        arrivals = t_arrivals.to_numpy()
+        return pd.DataFrame({
+            't_arval_queue': arrivals,
+            't_arval_srv': t_start,
+            't_depart_sys': t_depart,
+            't_sojourn': t_depart - arrivals,
+            't_waiting': t_start - arrivals,
+            't_service': t_depart - t_start,
+        }, index=t_arrivals.index.rename('agent'))
 
     @staticmethod
     def join_files(tops1, tops2):
@@ -175,17 +185,27 @@ class Utils():
         """
         stages = Utils.stages(tops1, tops2, tops, file)
         selected = tops if file is None else stages[0]
+        return Utils.duration_stats(selected, variance).to_frame('value')
 
-        stat_values = [
-            selected['t_sojourn'].mean(),
-            selected['t_waiting'].mean(),
-            selected['t_service'].mean()
-        ]
-        stat_names = ['mean_sojourn_time', 'mean_waiting_time', 'mean_service_time']
+    @staticmethod
+    def duration_stats(tops, variance=False):
+        """Computes means for the standard queue durations and optionally the sample variance."""
+        values = {
+            'mean_sojourn_time': tops['t_sojourn'].mean(),
+            'mean_waiting_time': tops['t_waiting'].mean(),
+            'mean_service_time': tops['t_service'].mean(),
+        }
         if variance:
-            stat_values.append(selected['t_sojourn'].var())
-            stat_names.append('var_sojourn_time')
-        return pd.DataFrame(stat_values, index=stat_names, columns=['value'])
+            values['var_sojourn_time'] = tops['t_sojourn'].var()
+        return pd.Series(values, dtype=float)
+
+    @staticmethod
+    def student_half_width(samples):
+        """Returns the 95% Student interval half-width per column of independent replications."""
+        from scipy.stats import t
+
+        n = samples.count()
+        return t.ppf(0.975, n - 1) * samples.std(ddof=1) / np.sqrt(n)
 
     @staticmethod
     def refusal_rate(tops1, tops2, tops, file=None):
