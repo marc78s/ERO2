@@ -23,7 +23,7 @@ class Utils():
 
     @staticmethod
     def simulate_queue(gen, t_arrivals, mu, n_servers, capacity=np.inf, p_backup=0.0,
-                       service_law=None, *, service_times=None):
+                       service_law=None, *, service_times=None, backup_draws=None):
         """
         Simulates a FIFO queue with n_servers identical servers, exponential by default.
 
@@ -38,6 +38,8 @@ class Utils():
             service_law : function (gen, mean, size) -> array of service times. If None, exponential law.
             service_times: optional series indexed by agent. If supplied, durations are taken from the
                            series instead of drawing them from mu or service_law.
+            backup_draws: optional uniform draws indexed by agent, reused instead of drawing again
+                          when assigning back-up with probability p_backup.
 
         Returns :
             A dataframe indexed by agent, sorted by queue arrival time, containing queue arrival times
@@ -57,7 +59,10 @@ class Utils():
             services = gen.exponential(1.0 / mu, n)
         else:
             services = service_law(gen, 1.0 / mu, n)
-        backed_up = gen.random(n) < p_backup if p_backup > 0 else np.zeros(n, dtype=bool)
+        backed_up = np.zeros(n, dtype=bool)
+        if p_backup > 0:
+            draws = gen.random(n) if backup_draws is None else backup_draws.loc[t_arrivals.index].to_numpy()
+            backed_up = draws < p_backup
 
         t_arval_srv = np.full(n, np.nan)
         t_depart_sys = np.full(n, np.nan)

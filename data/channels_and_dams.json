@@ -25,6 +25,14 @@
         "at": "2026-09-11T00:00:00+00:00"
       }
     },
+    "durations": {
+      "testsuite_s": {
+        "stats": {
+          "n": 134125,
+          "mean": 45.565
+        }
+      }
+    },
     "little": {
       "hours": 431,
       "arrivals": 117860,
@@ -56,6 +64,14 @@
       "running": {
         "value": 71.0,
         "at": "2026-10-06T13:00:00+00:00"
+      }
+    },
+    "durations": {
+      "testsuite_s": {
+        "stats": {
+          "n": 6232,
+          "mean": 0.12
+        }
       }
     },
     "little": {
