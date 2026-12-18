@@ -6,17 +6,11 @@ from Utils import Utils
 
 def generate_workload(gen, populations, n_pushes, mu2):
     """Draw a Poisson workload with class-specific service times and independent back-up draws."""
-    rates = np.asarray([rate for rate, _ in populations.values()])
+    rates, mean_services = np.asarray(list(populations.values())).T
     total_rate = rates.sum()
     arrivals = Utils.poisson_arrivals(gen, total_rate, n_pushes)
     # Independently labelling each arrival splits the total Poisson stream into two streams.
     classes = gen.choice(len(rates), size=n_pushes, p=rates / total_rate)
-    return _attach_services(gen, populations, arrivals, classes, mu2)
-
-
-def _attach_services(gen, populations, arrivals, classes, mu2):
-    mean_services = np.asarray([mean for _, mean in populations.values()])
-    n_pushes = len(arrivals)
     workload = pd.DataFrame({
         'population': np.asarray(list(populations))[classes],
         't_push': arrivals,
@@ -26,30 +20,6 @@ def _attach_services(gen, populations, arrivals, classes, mu2):
     })
     workload.index.name = 'agent'
     return workload
-
-
-def generate_peak_workload(gen, populations, mu2, peak_population, peak_count,
-                           peak_start, peak_duration, horizon):
-    """Replace one population's usual arrivals in a time window with the observed count.
-
-    Draw uniform times conditional on that count. Both populations keep their usual
-    independent Poisson arrivals outside the peak window.
-    """
-    peak_end = peak_start + peak_duration
-    if not 0 <= peak_start < peak_end <= horizon or peak_count < 0:
-        raise ValueError('The peak requires a valid time window and a non-negative count')
-    peak_class = list(populations).index(peak_population)
-    rates = np.asarray([rate for rate, _ in populations.values()])
-    total_rate = rates.sum()
-    n_background = gen.poisson(total_rate * horizon)
-    arrivals = gen.uniform(0, horizon, n_background)
-    classes = gen.choice(len(rates), size=n_background, p=rates / total_rate)
-    replaced = (classes == peak_class) & (arrivals >= peak_start) & (arrivals < peak_end)
-    peak_arrivals = gen.uniform(peak_start, peak_end, peak_count)
-    arrivals = np.concatenate([arrivals[~replaced], peak_arrivals])
-    classes = np.concatenate([classes[~replaced], np.full(peak_count, peak_class, dtype=int)])
-    order = np.argsort(arrivals, kind='stable')
-    return _attach_services(gen, populations, arrivals[order], classes[order], mu2)
 
 
 class channels_and_dams_simulation_1:
@@ -123,16 +93,13 @@ class channels_and_dams_simulation_1:
             'backup': np.maximum(waiting2 - (self.kf - 1), 0),
         }, index=pd.Index(time_steps, name='time'))
 
-    def stats(self, populations=('ING', 'PREPA'), *, pushed_between=None):
-        """Return durations and losses, optionally for pushes in a half-open time window."""
+    def stats(self, populations=('ING', 'PREPA')):
+        """Return durations, test waiting among admitted pushes and losses, by population."""
         if self.tops is None:
             raise RuntimeError('call run() first')
 
-        pushes = self.tops
-        if pushed_between is not None:
-            pushes = pushes[pushes['t_push'].between(*pushed_between, inclusive='left')]
-        groups = {name: pushes[pushes['population'] == name] for name in populations}
-        groups['Ensemble'] = pushes
+        groups = {name: self.tops[self.tops['population'] == name] for name in populations}
+        groups['Ensemble'] = self.tops
         rows = {}
         for name, tops in groups.items():
             rejected = tops['t_depart_sys1'].isna()
@@ -171,20 +138,67 @@ def replicate(scenarios, populations, n_pushes, mu2, seeds):
     return pd.concat(results, names=['scenario', 'seed', 'population'])
 
 
-def replicate_peak(scenarios, populations, mu2, seeds, peak_population, peak_count, duration,
-                   *, warmup=900, recovery=900):
-    """Pair scenarios around a finite peak and measure the cohort that pushed during it."""
-    results = {}
-    longest_cycle = 1.5 * max(config.get('tb', 0) for config in scenarios.values())
+def replicate_front(cases, populations, n_pushes, K, ks, kf, seeds, *, trace_cases=()):
+    """Compare front configurations with the same FIFO test departures in each replication.
+
+    cases and trace_cases contain (mu2, p) pairs. Back-up sizes are measured before the
+    last push, while results and waiting times include the final drain.
+    """
+    cases = tuple(cases)
+    if n_pushes < 1 or K < 1 or ks < K or kf < 1:
+        raise ValueError('Provide a positive workload and capacities that include all servers')
+    if any(mu2 <= 0 or not 0 <= p <= 1 for mu2, p in cases):
+        raise ValueError('Front rates must be positive and probabilities must be in [0, 1]')
+
+    fractions = np.linspace(0, 1, 101)
+    traces = {case: [] for case in trace_cases}
+    rows = []
     for seed in seeds:
-        gen = np.random.default_rng(seed)
-        start = warmup + gen.uniform(0, longest_cycle)
-        end = start + duration
-        workload = generate_peak_workload(
-            gen, populations, mu2, peak_population, peak_count, start, duration, end + recovery
-        )
-        for name, config in scenarios.items():
-            simulation = channels_and_dams_simulation_1(workload=workload, **config)
-            simulation.run()
-            results[name, seed] = simulation.stats(populations, pushed_between=(start, end))
-    return pd.concat(results, names=['scenario', 'seed', 'population'])
+        jobs = generate_workload(np.random.default_rng(seed), populations, n_pushes, mu2=1)
+        tests = Utils.simulate_queue(None, jobs['t_push'], None, K, ks - K,
+                                     service_times=jobs['service1'])
+        front_arrivals = tests['t_depart_sys'].dropna()
+        cutoff = jobs['t_push'].iloc[-1]
+        for mu2, p in cases:
+            front = Utils.simulate_queue(
+                None, front_arrivals, None, 1, kf - 1, p_backup=p,
+                service_times=jobs['service2'] / mu2, backup_draws=jobs['backup_draw'],
+            )
+            delivered = front.dropna(subset=['t_depart_sys'])
+            arrivals = delivered['t_arval_queue']
+            service_starts = delivered['t_arval_srv']
+            waiting_at_cutoff = ((arrivals <= cutoff) & (cutoff < service_starts)).sum()
+            rows.append({
+                'mu2': mu2,
+                'p': p,
+                'seed': seed,
+                'tests': len(front),
+                'blank': len(front) - len(delivered),
+                'blank_rate': front['t_depart_sys'].isna().mean(),
+                'mean_waiting2_time': delivered['t_waiting'].mean(),
+                'backup_at_cutoff': max(waiting_at_cutoff - (kf - 1), 0),
+            })
+            if (mu2, p) in traces:
+                waiting = Utils.count_between(arrivals, service_starts, fractions * cutoff)
+                traces[mu2, p].append(np.maximum(waiting - (kf - 1), 0))
+
+    results = pd.DataFrame(rows).set_index(['mu2', 'p', 'seed'])
+    mean_traces = pd.DataFrame(
+        {case: np.mean(samples, axis=0) for case, samples in traces.items() if samples},
+        index=pd.Index(fractions, name='fraction'),
+    )
+    return results, mean_traces
+
+
+def test_sizing_stats(runs):
+    """Summarize test-stage waiting per replication and pool refusal counts across seeds."""
+    waiting = runs['mean_waiting1_admitted'].unstack('seed').T
+    counts = runs[['arrivals', 'refused']].groupby(level=waiting.columns.names).sum()
+    mean = waiting.mean()
+    half_width = Utils.student_half_width(waiting)
+    return pd.DataFrame({
+        'waiting_mean': mean,
+        'waiting_half_width': half_width,
+        'waiting_upper': mean + half_width,
+        'refusal_rate': counts['refused'] / counts['arrivals'],
+    })
